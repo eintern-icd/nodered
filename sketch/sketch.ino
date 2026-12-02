@@ -1,272 +1,413 @@
-/*
-  NORVI X1 (CPU-ESPS3-X1) + X-RTD4  ->  Modbus TCP server
+//"NPD-NORVI X-AQ4"
+// CH1 / CH2 : 0-10V   (voltage outputs)
+// CH3 / CH4 : 0-20mA  (current outputs)
 
-  The X1 reads the X-RTD4 over I2C and publishes the values as Modbus registers.
-  Function codes 03 (holding) and 04 (input) both return the same register block.
-
-  Modbus TCP: port 502, unit ID 1, addresses are 0-based.
-
-  REGISTER MAP (all 16-bit, read-only)
-  Addr  Content                         Scaling
-  0-3   CH1..CH4 temperature (int16)    value / 10 = degC
-  4-7   CH1..CH4 resistance (uint16)    value / 10 = ohm
-  8-11  CH1..CH4 fault code (uint16)    0 = OK, anything else = channel invalid
-  12    Heartbeat counter (uint16)      +1 every poll cycle, wraps at 65535
-
-  Invalid markers (when fault <> 0):
-    temperature = -32768 (0x8000), resistance = 65535 (0xFFFF)
-  Fault code 65535 = X-RTD4 did not answer over I2C (comms failure).
-*/
 #include <Wire.h>
 #include <SPI.h>
-#include <Ethernet.h>
+#include <CST816S.h>
 
-// ---------------- USER SETTINGS ----------------
-#define MODBUS_PORT  502
-#define UNIT_ID      1
-#define USE_DHCP     true           // true = get IP from router, false = use the static IP below
-IPAddress staticIp(192, 168, 1, 100);
-IPAddress gatewayIp(192, 168, 1, 1);
-IPAddress subnetMask(255, 255, 255, 0);
-IPAddress dnsIp(192, 168, 1, 1);
+// ===================== LovyanGFX display setup =====================
+#define LGFX_USE_V1
+#include <LovyanGFX.hpp>
 
-#define RTD_ADDR     0x3F           // X-RTD4 I2C address (DIP all OFF)
-#define RTD_TYPE     0              // 0 = PT100, 1 = PT1000 (match the DIP switch)
-#define POLL_MS      1000           // how often the X-RTD4 is read
-// -----------------------------------------------
-
-// X1 pins
-#define SDA_PIN  8
-#define SCL_PIN  9
-#define ETH_SCK  12
-#define ETH_MISO 13
-#define ETH_MOSI 11
-#define ETH_CS   1
-#define ETH_RST  2
-
-// Register layout
-#define REG_TEMP       0
-#define REG_RES        4
-#define REG_FAULT      8
-#define REG_HEARTBEAT  12
-#define REG_COUNT      13
-
-uint16_t regs[REG_COUNT];
-EthernetServer server(MODBUS_PORT);
-uint32_t lastPoll = 0;
-
-// ---------- X-RTD4 over I2C ----------
-uint8_t crc8(const uint8_t *data, int len) {
-  uint8_t crc = 0x00;
-  while (len--) {
-    uint8_t extract = *data++;
-    for (uint8_t i = 8; i; i--) {
-      uint8_t sum = (crc ^ extract) & 0x01;
-      crc >>= 1;
-      if (sum) crc ^= 0x8C;
-      extract >>= 1;
+class LGFX : public lgfx::LGFX_Device {
+  lgfx::Panel_ST7789 _panel;
+  lgfx::Bus_SPI      _bus;
+public:
+  LGFX(void) {
+    { // ---- Display shares the main SPI bus with SD + Ethernet ----
+      auto c = _bus.config();
+      c.spi_host    = SPI2_HOST;   // FSPI - same host the Arduino SPI object uses on the S3
+      c.spi_mode    = 0;
+      c.freq_write  = 27000000;    // keep modest on a shared bus (SD/W5500 present)
+      c.freq_read   = 16000000;
+      c.spi_3wire   = false;
+      c.use_lock    = true;
+      c.dma_channel = SPI_DMA_CH_AUTO;
+      c.pin_sclk    = 12;          // shared SCLK
+      c.pin_mosi    = 11;          // shared MOSI
+      c.pin_miso    = 13;          // shared MISO
+      c.pin_dc      = 46;          // TFT_DC (display-only)
+      _bus.config(c);
+      _panel.setBus(&_bus);
     }
+    { auto c = _panel.config();
+      c.pin_cs   = 45;             // TFT_CS
+      c.pin_rst  = 47;             // TFT_RST (shared with touch RST)
+      c.pin_busy = -1;
+      c.panel_width  = 240;
+      c.panel_height = 320;        // set 240 if your panel is 240x240
+      c.offset_x = 0;
+      c.offset_y = 0;
+      c.offset_rotation = 0;
+      c.readable   = false;
+      c.invert     = true;         // panel inversion ON
+      c.rgb_order  = false;        // RGB order (red/blue were swapped on the panel with true)
+      c.dlen_16bit = false;
+      c.bus_shared = true;         // IMPORTANT: SD/Ethernet share this bus
+      _panel.config(c);
+    }
+    setPanel(&_panel);
   }
-  return crc;
+};
+LGFX tft;
+
+// LovyanGFX already defines these, but guard just in case
+#ifndef TFT_BLACK
+#define TFT_BLACK   0x0000
+#define TFT_WHITE   0xFFFF
+#define TFT_RED     0xF800
+#define TFT_GREEN   0x07E0
+#define TFT_BLUE    0x001F
+#define TFT_YELLOW  0xFFE0
+#define TFT_CYAN    0x07FF
+#define TFT_MAGENTA 0xF81F
+#endif
+// ==================================================================
+
+#define SDA   8
+#define SCL   9
+
+#define MISO 13
+#define MOSI 11
+#define SCLK 12
+
+#define PORT_RST 38
+
+// ================= AQ4 slave (DAC) I2C target =================
+#define DAC_ADDR 0x5F
+
+CST816S touch(8, 9, 47, 48);   // sda, scl, rst, irq
+
+// =========================================================
+// Channel model
+// =========================================================
+struct Channel {
+  const char* label;
+  float value;
+  float minV;
+  float maxV;
+  float step;
+  const char* unit;
+  int   ioChannel;   // 1..4, matches AQ4 register map
+};
+
+Channel channels[4] = {
+  { "CH1", 0.0, 0.0, 10.0, 0.5, "V",  1 },
+  { "CH2", 0.0, 0.0, 10.0, 0.5, "V",  2 },
+  { "CH3", 0.0, 0.0, 20.0, 0.5, "mA", 3 },
+  { "CH4", 0.0, 0.0, 20.0, 0.5, "mA", 4 },
+};
+
+int activeCh = 0;
+String lastStatus = "";
+uint16_t statusColor = TFT_CYAN;   // cyan = OK, red = I2C failure
+
+int16_t W, H;
+
+struct Rect { int16_t x, y, w, h; };
+
+Rect chBtn[4];
+Rect btnMinus, btnPlus;
+Rect btnSend;
+
+int valueAreaTop, valueAreaH;
+int statusAreaTop, statusAreaH;
+
+unsigned long lastTouchMs = 0;
+const unsigned long TOUCH_DEBOUNCE_MS = 220;
+
+uint8_t i2cFailCount = 0;
+
+// =========================================================
+void setup() {
+  Serial.begin(115200);
+  delay(300);
+
+  Wire.begin(SDA, SCL);   // single shared bus: touch IC + AQ4 slave
+  delay(100);
+
+  touch.begin();
+
+  pinMode(PORT_RST, OUTPUT);
+  digitalWrite(PORT_RST, HIGH);
+  delay(100);
+
+  SPI.begin(SCLK, MISO, MOSI);
+  delay(200);
+
+  config_dac(DAC_ADDR, 0, 0, 1, 1);   // CH1/2 = voltage, CH3/4 = current
+
+  tft.init();
+  tft.setRotation(0);
+  tft.setTextDatum(lgfx::textdatum_t::baseline_left);   // cursor Y = text baseline, same layout as before
+  W = tft.width();
+  H = tft.height();
+
+  tft.fillScreen(TFT_BLACK);
+
+  buildLayout();
+  drawScreen();
 }
 
-void setInvalid(uint8_t ch, uint16_t faultCode) {   // ch = 1..4
-  regs[REG_TEMP + ch - 1]  = 0x8000;
-  regs[REG_RES + ch - 1]   = 0xFFFF;
-  regs[REG_FAULT + ch - 1] = faultCode;
-}
-
-void readPair(uint8_t chA, uint8_t chB) {
-  Wire.beginTransmission(RTD_ADDR);
-  Wire.write(0x01);
-  Wire.write(RTD_TYPE);
-  Wire.write(chA);
-  Wire.write(chB);
-  if (Wire.endTransmission() != 0) {
-    setInvalid(chA, 0xFFFF);
-    setInvalid(chB, 0xFFFF);
-    return;
-  }
-  delay(15);
-
-  const uint8_t total = 24;
-  if (Wire.requestFrom((uint8_t)RTD_ADDR, total) != total) {
-    while (Wire.available()) Wire.read();
-    setInvalid(chA, 0xFFFF);
-    setInvalid(chB, 0xFFFF);
-    return;
-  }
-
-  for (int idx = 0; idx < 2; idx++) {
-    uint8_t want = (idx == 0) ? chA : chB;
-    uint8_t buf[12];
-    for (int i = 0; i < 12; i++) buf[i] = Wire.read();
-
-    if (buf[0] != 0xAA || buf[1] != want || crc8(buf, 11) != buf[11]) {
-      setInvalid(want, 0xFFFF);
-      continue;
+// =========================================================
+void loop() {
+  if (touch.available()) {
+    unsigned long now = millis();
+    if (now - lastTouchMs > TOUCH_DEBOUNCE_MS) {
+      lastTouchMs = now;
+      handleTouch(touch.data.x, touch.data.y);
     }
-    uint8_t fault = buf[10];
-    if (fault != 0) {
-      setInvalid(want, fault);
-      continue;
-    }
-    float temp, res;
-    memcpy(&temp, &buf[2], 4);
-    memcpy(&res,  &buf[6], 4);
-
-    long t = lroundf(temp * 10.0f);
-    long r = lroundf(res * 10.0f);
-    if (t < -32767) t = -32767;
-    if (t >  32767) t =  32767;
-    if (r < 0)      r = 0;
-    if (r > 65534)  r = 65534;
-
-    regs[REG_TEMP + want - 1]  = (uint16_t)(int16_t)t;
-    regs[REG_RES + want - 1]   = (uint16_t)r;
-    regs[REG_FAULT + want - 1] = 0;
   }
 }
 
-void pollModule() {
-  readPair(1, 2);
-  readPair(3, 4);
-  regs[REG_HEARTBEAT]++;
+// =========================================================
+// I2C BUS RECOVERY — same pattern as the old AQ4 master
+// =========================================================
+void i2cBusRecover() {
+  Wire.end();
+  pinMode(SCL, OUTPUT);
+  pinMode(SDA, INPUT_PULLUP);
+  for (int i = 0; i < 9; i++) {
+    digitalWrite(SCL, HIGH); delayMicroseconds(5);
+    digitalWrite(SCL, LOW);  delayMicroseconds(5);
+    if (digitalRead(SDA) == HIGH) break;
+  }
+  pinMode(SDA, OUTPUT);
+  digitalWrite(SDA, LOW);  delayMicroseconds(5);
+  digitalWrite(SCL, HIGH); delayMicroseconds(5);
+  digitalWrite(SDA, HIGH); delayMicroseconds(5);
+  Wire.begin(SDA, SCL);
+  Serial.println("I2C bus recovered");
 }
 
-void printStatus() {
-  Serial.print("HB ");
-  Serial.print(regs[REG_HEARTBEAT]);
-  for (int ch = 0; ch < 4; ch++) {
-    Serial.print(" | CH");
-    Serial.print(ch + 1);
-    Serial.print(" ");
-    if (regs[REG_FAULT + ch] == 0) {
-      Serial.print((int16_t)regs[REG_TEMP + ch] / 10.0f, 1);
-      Serial.print("C");
-    } else {
-      Serial.print("FAULT ");
-      Serial.print(regs[REG_FAULT + ch]);
-    }
-  }
-  Serial.println();
-}
+// =========================================================
+// WRITE DAC CHANNEL — identical register map to the old master
+// =========================================================
+bool write_channel(byte device_address, unsigned int channel, unsigned int value) {
+  Wire.beginTransmission(device_address);
+  Wire.write(1 + (channel * 2));
+  Wire.write(value >> 8);
+  Wire.write(value & 0xFF);
+  byte err = Wire.endTransmission();
 
-// ---------- Modbus TCP ----------
-bool readExact(EthernetClient &c, uint8_t *buf, size_t n, uint32_t timeoutMs) {
-  uint32_t start = millis();
-  size_t got = 0;
-  while (got < n) {
-    if (c.available()) {
-      buf[got++] = (uint8_t)c.read();
-    } else if (!c.connected() || millis() - start > timeoutMs) {
-      return false;
-    }
+  if (err != 0) {
+    Serial.print("I2C TX FAIL err="); Serial.println(err);
+    if (++i2cFailCount >= 2) { i2cBusRecover(); i2cFailCount = 0; }
+    return false;
   }
+
+  i2cFailCount = 0;
   return true;
 }
 
-void sendException(EthernetClient &c, const uint8_t *req, uint8_t code) {
-  uint8_t r[9] = { req[0], req[1], 0, 0, 0, 3, req[6], (uint8_t)(req[7] | 0x80), code };
-  c.write(r, 9);
-}
+void config_dac(byte device_address, unsigned int c1, unsigned int c2, unsigned int c3, unsigned int c4) {
+  unsigned int tft_cfg = 0;
+  tft_cfg |= (c4 << 3);
+  tft_cfg |= (c3 << 2);
+  tft_cfg |= (c2 << 1);
+  tft_cfg |= c1;
 
-void handleRequest(EthernetClient &c) {
-  uint8_t req[262];
-  if (!readExact(c, req, 7, 100)) { c.stop(); return; }
+  Wire.beginTransmission(device_address);
+  Wire.write(0x01);
+  Wire.write(tft_cfg);
+  byte err = Wire.endTransmission();
 
-  uint16_t protoId = (req[2] << 8) | req[3];
-  uint16_t len     = (req[4] << 8) | req[5];
-  if (protoId != 0 || len < 2 || len > 255) { c.stop(); return; }
-  if (!readExact(c, req + 7, len - 1, 100)) { c.stop(); return; }
-
-  uint8_t unit = req[6];
-  uint8_t fc   = req[7];
-  if (unit != UNIT_ID && unit != 0xFF) return;          // not for us
-
-  if (fc != 0x03 && fc != 0x04) { sendException(c, req, 0x01); return; }
-  if (len != 6)                 { sendException(c, req, 0x03); return; }
-
-  uint16_t addr = (req[8] << 8) | req[9];
-  uint16_t qty  = (req[10] << 8) | req[11];
-  if (qty < 1 || qty > 125)      { sendException(c, req, 0x03); return; }
-  if (addr + qty > REG_COUNT)    { sendException(c, req, 0x02); return; }
-
-  uint8_t resp[9 + 2 * 125];
-  uint16_t rlen = 3 + 2 * qty;
-  resp[0] = req[0]; resp[1] = req[1];
-  resp[2] = 0;      resp[3] = 0;
-  resp[4] = rlen >> 8; resp[5] = rlen & 0xFF;
-  resp[6] = req[6]; resp[7] = fc; resp[8] = 2 * qty;
-  for (uint16_t i = 0; i < qty; i++) {
-    resp[9 + 2 * i]  = regs[addr + i] >> 8;
-    resp[10 + 2 * i] = regs[addr + i] & 0xFF;
-  }
-  c.write(resp, 9 + 2 * qty);
-}
-
-// ---------- Ethernet ----------
-void startEthernet() {
-  SPI.begin(ETH_SCK, ETH_MISO, ETH_MOSI, ETH_CS);
-  pinMode(ETH_RST, OUTPUT);
-  digitalWrite(ETH_RST, LOW);
-  delay(50);
-  digitalWrite(ETH_RST, HIGH);
-  delay(300);
-  Ethernet.init(ETH_CS);
-
-  uint8_t mac[6];
-  uint64_t id = ESP.getEfuseMac();
-  mac[0] = 0x02;                                   // locally administered
-  for (int i = 1; i < 6; i++) mac[i] = (id >> (8 * (i - 1))) & 0xFF;
-
-  bool ok = false;
-  if (USE_DHCP) {
-    Serial.println("Starting Ethernet with DHCP...");
-    ok = (Ethernet.begin(mac, 10000) != 0);
-    if (!ok) Serial.println("DHCP failed, falling back to static IP");
-  }
-  if (!ok) Ethernet.begin(mac, staticIp, dnsIp, gatewayIp, subnetMask);
-
-  if (Ethernet.hardwareStatus() == EthernetNoHardware) {
-    Serial.println("ERROR: Ethernet chip not found");
-  }
-  if (Ethernet.linkStatus() == LinkOFF) {
-    Serial.println("WARNING: Ethernet cable not connected");
+  if (err != 0) {
+    Serial.print("I2C CONFIG FAIL err="); Serial.println(err);
+    if (++i2cFailCount >= 2) { i2cBusRecover(); i2cFailCount = 0; }
+  } else {
+    i2cFailCount = 0;
   }
 }
 
-void setup() {
-  Serial.begin(115200);
-  delay(2000);
-  Serial.println("NORVI X1 + X-RTD4 Modbus TCP server");
+// =========================================================
+// Build every rectangle top-to-bottom
+// =========================================================
+void buildLayout() {
+  int margin = 8;
 
-  Wire.begin(SDA_PIN, SCL_PIN);
-  for (int i = 0; i < REG_COUNT; i++) regs[i] = 0;
-  for (uint8_t ch = 1; ch <= 4; ch++) setInvalid(ch, 0xFFFF);
+  int chW = (W - margin * 5) / 4;
+  int chY = 38;
+  int chH = 46;
 
-  startEthernet();
-  server.begin();
+  for (int i = 0; i < 4; i++) {
+    chBtn[i].x = margin + i * (chW + margin);
+    chBtn[i].y = chY;
+    chBtn[i].w = chW;
+    chBtn[i].h = chH;
+  }
 
-  Serial.print("Modbus TCP server at ");
-  Serial.print(Ethernet.localIP());
-  Serial.print(":");
-  Serial.print(MODBUS_PORT);
-  Serial.print("  unit ID ");
-  Serial.println(UNIT_ID);
+  valueAreaTop = chY + chH + 8;
+  valueAreaH   = 80;
 
-  pollModule();
+  int stepY = valueAreaTop + valueAreaH + 6;
+  int stepH = 44;
+  int smallW = (W - margin * 3) / 2;
+
+  btnMinus.x = margin;
+  btnMinus.y = stepY;
+  btnMinus.w = smallW;
+  btnMinus.h = stepH;
+
+  btnPlus.x = margin * 2 + smallW;
+  btnPlus.y = stepY;
+  btnPlus.w = smallW;
+  btnPlus.h = stepH;
+
+  int sendY = stepY + stepH + 8;
+  int sendH = 50;
+  btnSend.x = margin;
+  btnSend.y = sendY;
+  btnSend.w = W - margin * 2;
+  btnSend.h = sendH;
+
+  statusAreaTop = sendY + sendH + 8;
+  statusAreaH   = 24;
+
+  Serial.print("Layout fits, bottom margin = ");
+  Serial.println(H - (statusAreaTop + statusAreaH));
 }
 
-void loop() {
-  Ethernet.maintain();
+bool inRect(int16_t x, int16_t y, Rect r) {
+  return (x >= r.x && x <= r.x + r.w && y >= r.y && y <= r.y + r.h);
+}
 
-  EthernetClient client = server.available();
-  if (client) handleRequest(client);
-
-  if (millis() - lastPoll >= POLL_MS) {
-    lastPoll = millis();
-    pollModule();
-    printStatus();
+// =========================================================
+void handleTouch(int16_t x, int16_t y) {
+  for (int i = 0; i < 4; i++) {
+    if (inRect(x, y, chBtn[i])) {
+      activeCh = i;
+      drawScreen();
+      return;
+    }
   }
+
+  Channel &c = channels[activeCh];
+
+  if (inRect(x, y, btnMinus)) { adjustValue(-c.step); return; }
+  if (inRect(x, y, btnPlus))  { adjustValue(+c.step); return; }
+  if (inRect(x, y, btnSend))  { sendActiveChannel();   return; }
+}
+
+void adjustValue(float delta) {
+  Channel &c = channels[activeCh];
+  c.value += delta;
+  if (c.value < c.minV) c.value = c.minV;
+  if (c.value > c.maxV) c.value = c.maxV;
+  drawValueArea();
+}
+
+// =========================================================
+// Send the active channel's value straight to the AQ4 slave over I2C
+// (same scaling the old master used: 0-10V / 0-20mA -> 13-bit DAC code)
+// =========================================================
+void sendActiveChannel() {
+  Channel &c = channels[activeCh];
+
+  float fullScale = (c.ioChannel <= 2) ? 11.0 : 25.0;   // AD74412R hardware full-scale: 11V / 25mA
+  uint16_t dac_value = (uint16_t)((c.value / fullScale) * 8191);
+  bool ok = write_channel(DAC_ADDR, c.ioChannel, dac_value);
+
+  if (ok) {
+    lastStatus  = "Sent " + String(c.label) + " = " + String(c.value, 2) + " " + c.unit;
+    statusColor = TFT_CYAN;
+  } else {
+    lastStatus  = "I2C FAIL - not sent";
+    statusColor = TFT_RED;
+  }
+  Serial.print(c.label); Serial.print(" = "); Serial.print(c.value);
+  Serial.print(" "); Serial.print(c.unit); Serial.print(" | DAC Code = "); Serial.println(dac_value);
+
+  drawStatusArea();
+}
+
+// =========================================================
+// Drawing
+// =========================================================
+void drawScreen() {
+  tft.fillScreen(TFT_BLACK);
+
+  tft.setTextColor(TFT_YELLOW);
+  tft.setFont(&fonts::FreeSansBold12pt7b);
+  tft.setCursor(8, 20);
+  tft.print("NORVI-X-AQ4");
+
+  drawChannelButtons();
+  drawValueArea();
+  drawStepButtons();
+  drawSendButton();
+  drawStatusArea();
+}
+
+void drawChannelButtons() {
+  for (int i = 0; i < 4; i++) {
+    bool active = (i == activeCh);
+    uint16_t fill = active ? TFT_BLUE : TFT_DARKGREY;
+    tft.fillRoundRect(chBtn[i].x, chBtn[i].y, chBtn[i].w, chBtn[i].h, 6, fill);
+    tft.drawRoundRect(chBtn[i].x, chBtn[i].y, chBtn[i].w, chBtn[i].h, 6, TFT_WHITE);
+
+    tft.setTextColor(TFT_WHITE);
+    tft.setFont(&fonts::FreeSansBold9pt7b);
+    int16_t tw = tft.textWidth(channels[i].label);
+    tft.setCursor(chBtn[i].x + (chBtn[i].w - tw) / 2, chBtn[i].y + chBtn[i].h / 2 + 6);
+    tft.print(channels[i].label);
+  }
+}
+
+void drawValueArea() {
+  tft.fillRect(0, valueAreaTop, W, valueAreaH, TFT_BLACK);
+
+  Channel &c = channels[activeCh];
+
+  char buf[24];
+  snprintf(buf, sizeof(buf), "%.2f %s", c.value, c.unit);
+
+  tft.setTextColor(TFT_GREEN);
+  tft.setFont(&fonts::FreeSansBold24pt7b);
+  int16_t tw = tft.textWidth(buf);
+  tft.setCursor((W - tw) / 2, valueAreaTop + 38);
+  tft.print(buf);
+
+  char rangeBuf[32];
+  snprintf(rangeBuf, sizeof(rangeBuf), "Range: %.1f - %.1f %s", c.minV, c.maxV, c.unit);
+  tft.setTextColor(TFT_LIGHTGREY);
+  tft.setFont(&fonts::FreeSans9pt7b);
+  tw = tft.textWidth(rangeBuf);
+  tft.setCursor((W - tw) / 2, valueAreaTop + 68);
+  tft.print(rangeBuf);
+}
+
+void drawStepButtons() {
+  tft.fillRoundRect(btnMinus.x, btnMinus.y, btnMinus.w, btnMinus.h, 6, TFT_RED);
+  tft.drawRoundRect(btnMinus.x, btnMinus.y, btnMinus.w, btnMinus.h, 6, TFT_WHITE);
+  tft.fillRoundRect(btnPlus.x, btnPlus.y, btnPlus.w, btnPlus.h, 6, TFT_GREEN);
+  tft.drawRoundRect(btnPlus.x, btnPlus.y, btnPlus.w, btnPlus.h, 6, TFT_WHITE);
+
+  tft.setTextColor(TFT_WHITE);
+  tft.setFont(&fonts::FreeSansBold18pt7b);
+  centerText("-", btnMinus);
+  centerText("+", btnPlus);
+}
+
+void drawSendButton() {
+  tft.fillRoundRect(btnSend.x, btnSend.y, btnSend.w, btnSend.h, 8, TFT_ORANGE);
+  tft.drawRoundRect(btnSend.x, btnSend.y, btnSend.w, btnSend.h, 8, TFT_WHITE);
+  tft.setTextColor(TFT_BLACK);
+  tft.setFont(&fonts::FreeSansBold12pt7b);
+  centerText("SEND", btnSend);
+}
+
+void drawStatusArea() {
+  tft.fillRect(0, statusAreaTop, W, statusAreaH, TFT_BLACK);
+  tft.setTextColor(statusColor);
+  tft.setFont(&fonts::FreeSans9pt7b);
+  tft.setCursor(8, statusAreaTop + 16);
+  tft.print(lastStatus);
+}
+
+void centerText(const char* txt, Rect r) {
+  int16_t tw = tft.textWidth(txt);
+  tft.setCursor(r.x + (r.w - tw) / 2, r.y + r.h / 2 + 5);
+  tft.print(txt);
 }
