@@ -1,0 +1,35 @@
+{
+  "schemaVersion": 2,
+  "name": "NodeRed",
+  "target": {
+    "framework": "arduino",
+    "board": "esp32:esp32:esp32s3",
+    "options": {
+      "CDCOnBoot": "cdc",
+      "CPUFreq": "240",
+      "DebugLevel": "none",
+      "DFUOnBoot": "default",
+      "EraseFlash": "none",
+      "EventsCore": "1",
+      "FlashMode": "qio",
+      "FlashSize": "16M",
+      "JTAGAdapter": "default",
+      "LoopCore": "1",
+      "MSCOnBoot": "default",
+      "PartitionScheme": "min_spiffs",
+      "PSRAM": "enabled",
+      "UploadMode": "default",
+      "UploadSpeed": "115200",
+      "USBMode": "hwcdc",
+      "ZigbeeMode": "default"
+    }
+  },
+  "serial": {
+    "baudRate": 115200
+  },
+  "build": {
+    "properties": []
+  },
+  "createdAt": "2026-12-02T03:57:11.927Z",
+  "updatedAt": "2026-12-02T03:58:32.636Z"
+}
