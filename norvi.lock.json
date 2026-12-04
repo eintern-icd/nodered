@@ -7,12 +7,48 @@
         "name": "Ethernet",
         "version": "2.0.2",
         "scope": "shared"
+      },
+      {
+        "name": "CST816S",
+        "version": "1.3.0",
+        "scope": "shared"
+      },
+      {
+        "name": "TFT_eSPI",
+        "version": "2.5.43",
+        "scope": "shared"
+      },
+      {
+        "name": "RTClib",
+        "version": "2.1.4",
+        "scope": "shared"
+      },
+      {
+        "name": "Adafruit BusIO",
+        "version": "1.17.4",
+        "scope": "shared"
       }
     ],
     "managerResolved": [
       {
+        "name": "Adafruit BusIO",
+        "version": "1.17.4"
+      },
+      {
+        "name": "CST816S",
+        "version": "1.3.0"
+      },
+      {
         "name": "Ethernet",
         "version": "2.0.2"
+      },
+      {
+        "name": "RTClib",
+        "version": "2.1.4"
+      },
+      {
+        "name": "TFT_eSPI",
+        "version": "2.5.43"
       }
     ],
     "git": []
