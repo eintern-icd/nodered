@@ -1,39 +1,31 @@
 /*
-  NORVI X1 (CPU-ESPS3-X1) + X-RTD4  ->  Modbus TCP server
+  NORVI X1 (CPU-ESPS3-X1) + X-TC4 -> Modbus TCP server
+  Port 502, unit ID 1, function codes 03 and 04, addresses are 0-based.
 
-  The X1 reads the X-RTD4 over I2C and publishes the values as Modbus registers.
-  Function codes 03 (holding) and 04 (input) both return the same register block.
-
-  Modbus TCP: port 502, unit ID 1, addresses are 0-based.
-
-  REGISTER MAP (all 16-bit, read-only)
-  Addr  Content                         Scaling
-  0-3   CH1..CH4 temperature (int16)    value / 10 = degC
-  4-7   CH1..CH4 resistance (uint16)    value / 10 = ohm
-  8-11  CH1..CH4 fault code (uint16)    0 = OK, anything else = channel invalid
-  12    Heartbeat counter (uint16)      +1 every poll cycle, wraps at 65535
-
-  Invalid markers (when fault <> 0):
-    temperature = -32768 (0x8000), resistance = 65535 (0xFFFF)
-  Fault code 65535 = X-RTD4 did not answer over I2C (comms failure).
+  Addr  Content                       Scaling
+  0-3   CH1..CH4 temperature (int16)  /10 = degC
+  4-7   CH1..CH4 fault code (uint16)  0 = OK, 65535 = X-TC4 not answering or bad reply
+  8     Heartbeat (uint16)            +1 every poll cycle
+  Invalid channel: temperature = -32768 (0x8000)
 */
 #include <Wire.h>
 #include <SPI.h>
 #include <Ethernet.h>
 
-// ---------------- USER SETTINGS ----------------
+// ---- User settings ----
 #define MODBUS_PORT  502
 #define UNIT_ID      1
-#define USE_DHCP     true           // true = get IP from router, false = use the static IP below
+#define USE_DHCP     true           // false = use the static IP below
 IPAddress staticIp(192, 168, 1, 100);
 IPAddress gatewayIp(192, 168, 1, 1);
 IPAddress subnetMask(255, 255, 255, 0);
 IPAddress dnsIp(192, 168, 1, 1);
 
-#define RTD_ADDR     0x3F           // X-RTD4 I2C address (DIP all OFF)
-#define RTD_TYPE     0              // 0 = PT100, 1 = PT1000 (match the DIP switch)
-#define POLL_MS      1000           // how often the X-RTD4 is read
-// -----------------------------------------------
+#define TC_ADDR      0x18           // X-TC4 I2C address (DIP all OFF)
+#define TC_CHUNK     1              // channels requested per I2C read (1 = safest; the guide does not state the limit)
+#define SHOW_RAW     false          // true = print the raw bytes of every channel (for troubleshooting)
+#define POLL_MS      1000
+// -----------------------
 
 // X1 pins
 #define SDA_PIN  8
@@ -44,18 +36,16 @@ IPAddress dnsIp(192, 168, 1, 1);
 #define ETH_CS   1
 #define ETH_RST  2
 
-// Register layout
 #define REG_TEMP       0
-#define REG_RES        4
-#define REG_FAULT      8
-#define REG_HEARTBEAT  12
-#define REG_COUNT      13
+#define REG_FAULT      4
+#define REG_HEARTBEAT  8
+#define REG_COUNT      9
 
 uint16_t regs[REG_COUNT];
 EthernetServer server(MODBUS_PORT);
 uint32_t lastPoll = 0;
 
-// ---------- X-RTD4 over I2C ----------
+// ---- X-TC4 over I2C ----
 uint8_t crc8(const uint8_t *data, int len) {
   uint8_t crc = 0x00;
   while (len--) {
@@ -72,65 +62,76 @@ uint8_t crc8(const uint8_t *data, int len) {
 
 void setInvalid(uint8_t ch, uint16_t faultCode) {   // ch = 1..4
   regs[REG_TEMP + ch - 1]  = 0x8000;
-  regs[REG_RES + ch - 1]   = 0xFFFF;
   regs[REG_FAULT + ch - 1] = faultCode;
 }
 
-void readPair(uint8_t chA, uint8_t chB) {
-  Wire.beginTransmission(RTD_ADDR);
-  Wire.write(0x01);
-  Wire.write(RTD_TYPE);
-  Wire.write(chA);
-  Wire.write(chB);
+// Reads 'count' channels starting at channel 'first'. Reply: 8 bytes per channel:
+// [0] header, [1] channel, [2..5] temperature (float), [6] fault, [7] CRC-8 of bytes 0..6
+void readChunk(uint8_t first, uint8_t count) {
+  Wire.beginTransmission(TC_ADDR);
+  Wire.write(0x01);                                  // command: read channels
+  for (uint8_t i = 0; i < count; i++) Wire.write((uint8_t)(first + i));
   if (Wire.endTransmission() != 0) {
-    setInvalid(chA, 0xFFFF);
-    setInvalid(chB, 0xFFFF);
+    for (uint8_t i = 0; i < count; i++) setInvalid(first + i, 0xFFFF);
     return;
   }
   delay(15);
 
-  const uint8_t total = 24;
-  if (Wire.requestFrom((uint8_t)RTD_ADDR, total) != total) {
+  const uint8_t total = count * 8;
+  if (Wire.requestFrom((uint8_t)TC_ADDR, total) != total) {
     while (Wire.available()) Wire.read();
-    setInvalid(chA, 0xFFFF);
-    setInvalid(chB, 0xFFFF);
+    for (uint8_t i = 0; i < count; i++) setInvalid(first + i, 0xFFFF);
     return;
   }
 
-  for (int idx = 0; idx < 2; idx++) {
-    uint8_t want = (idx == 0) ? chA : chB;
-    uint8_t buf[12];
-    for (int i = 0; i < 12; i++) buf[i] = Wire.read();
+  for (uint8_t idx = 0; idx < count; idx++) {
+    uint8_t want = first + idx;
+    uint8_t buf[8];
+    for (int i = 0; i < 8; i++) buf[i] = Wire.read();
 
-    if (buf[0] != 0xAA || buf[1] != want || crc8(buf, 11) != buf[11]) {
+    if (SHOW_RAW) {
+      Serial.print("RAW CH");
+      Serial.print(want);
+      Serial.print(":");
+      for (int i = 0; i < 8; i++) {
+        Serial.print(" ");
+        if (buf[i] < 16) Serial.print("0");
+        Serial.print(buf[i], HEX);
+      }
+      Serial.println();
+    }
+
+    if (buf[1] != want || crc8(buf, 7) != buf[7]) {
       setInvalid(want, 0xFFFF);
       continue;
     }
-    uint8_t fault = buf[10];
+    uint8_t fault = buf[6];
     if (fault != 0) {
       setInvalid(want, fault);
       continue;
     }
-    float temp, res;
+    float temp;
     memcpy(&temp, &buf[2], 4);
-    memcpy(&res,  &buf[6], 4);
+    if (isnan(temp) || temp < -1000.0f || temp > 2000.0f) {
+      setInvalid(want, 0xFFFF);
+      continue;
+    }
 
     long t = lroundf(temp * 10.0f);
-    long r = lroundf(res * 10.0f);
     if (t < -32767) t = -32767;
     if (t >  32767) t =  32767;
-    if (r < 0)      r = 0;
-    if (r > 65534)  r = 65534;
 
     regs[REG_TEMP + want - 1]  = (uint16_t)(int16_t)t;
-    regs[REG_RES + want - 1]   = (uint16_t)r;
     regs[REG_FAULT + want - 1] = 0;
   }
 }
 
 void pollModule() {
-  readPair(1, 2);
-  readPair(3, 4);
+  for (uint8_t ch = 1; ch <= 4; ch += TC_CHUNK) {
+    uint8_t n = TC_CHUNK;
+    if (ch + n - 1 > 4) n = 4 - ch + 1;
+    readChunk(ch, n);
+  }
   regs[REG_HEARTBEAT]++;
 }
 
@@ -152,7 +153,7 @@ void printStatus() {
   Serial.println();
 }
 
-// ---------- Modbus TCP ----------
+// ---- Modbus TCP ----
 bool readExact(EthernetClient &c, uint8_t *buf, size_t n, uint32_t timeoutMs) {
   uint32_t start = millis();
   size_t got = 0;
@@ -182,7 +183,7 @@ void handleRequest(EthernetClient &c) {
 
   uint8_t unit = req[6];
   uint8_t fc   = req[7];
-  if (unit != UNIT_ID && unit != 0xFF) return;          // not for us
+  if (unit != UNIT_ID && unit != 0xFF) return;
 
   if (fc != 0x03 && fc != 0x04) { sendException(c, req, 0x01); return; }
   if (len != 6)                 { sendException(c, req, 0x03); return; }
@@ -205,7 +206,7 @@ void handleRequest(EthernetClient &c) {
   c.write(resp, 9 + 2 * qty);
 }
 
-// ---------- Ethernet ----------
+// ---- Ethernet ----
 void startEthernet() {
   SPI.begin(ETH_SCK, ETH_MISO, ETH_MOSI, ETH_CS);
   pinMode(ETH_RST, OUTPUT);
@@ -217,7 +218,7 @@ void startEthernet() {
 
   uint8_t mac[6];
   uint64_t id = ESP.getEfuseMac();
-  mac[0] = 0x02;                                   // locally administered
+  mac[0] = 0x02;
   for (int i = 1; i < 6; i++) mac[i] = (id >> (8 * (i - 1))) & 0xFF;
 
   bool ok = false;
@@ -239,7 +240,7 @@ void startEthernet() {
 void setup() {
   Serial.begin(115200);
   delay(2000);
-  Serial.println("NORVI X1 + X-RTD4 Modbus TCP server");
+  Serial.println("NORVI X1 + X-TC4 Modbus TCP server");
 
   Wire.begin(SDA_PIN, SCL_PIN);
   for (int i = 0; i < REG_COUNT; i++) regs[i] = 0;
